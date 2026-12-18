@@ -1,15 +1,19 @@
 import os
+import threading
+from collections.abc import Callable
 from pathlib import Path
 
-import pymem.exception
-import pymem.process
 import streamlit as st
-import win32process
-from pymem.ressources.structure import MODULEINFO
 
+from functions.esp import ESPController
+from functions.rcs import rcs
+from functions.trig import trig
 from utils.config import TRIGGER_KEYS
-from utils.memory import ProcessMemory
-from utils.thread_manager import ThreadManager
+from utils.memory import CouldNotOpenProcess, ProcessMemory, ProcessNotFound
+from utils.offsets import CLIENT_MODULE, OffsetError, Offsets, load_offsets
+from utils.thread_manager import ThreadConfig, ThreadManager
+
+GAME_PROCESS = "cs2.exe"
 
 st.set_page_config(
     page_title="CORAL.py",
@@ -19,50 +23,62 @@ st.set_page_config(
 )
 state = st.session_state
 _HERE = Path(__file__).resolve().parent
-STILL_ACTIVE = 259  # GetExitCodeProcess result for a process that has not exited
-
-try:  # utils.offsets parses output/*.json at import and raises RuntimeError if the dump is missing or stale
-    from functions.esp import ESPController
-    from functions.rcs import rcs
-    from functions.trig import trig
-except RuntimeError as e:
-    st.error(str(e), icon="\U0001f6a8")
-    st.stop()
 
 if st.sidebar.button("Shut Down"):
     os._exit(0)  # daemon workers and the raylib window go down with the process
 
+Attachment = tuple[ProcessMemory, int, Offsets, ThreadManager]
 
-def _still_attached(res: tuple[ProcessMemory, int, ThreadManager]) -> bool:
-    mem, _, mgr = res
-    if win32process.GetExitCodeProcess(mem.pymem.process_handle) == STILL_ACTIVE:
+
+def _still_attached(res: Attachment) -> bool:
+    mem, _, _, mgr = res
+    if mem.is_alive():
         return True
-    mgr.stop_all()  # cs2.exe exited: stop the old workers before re-attaching
-    mem.pymem.close_process()
+    mgr.stop_all()  # the game exited: stop the old workers before re-attaching
+    mem.close()
     return False
 
 
 @st.cache_resource(validate=_still_attached)  # one attach per server process, shared by every tab and refresh
-def _attach() -> tuple[ProcessMemory, int, ThreadManager]:
-    mem = ProcessMemory("cs2.exe")  # ProcessNotFound propagates and is not cached
-    module = pymem.process.module_from_name(mem.pymem.process_handle, "client.dll")
-    if not isinstance(module, MODULEINFO):
-        mem.pymem.close_process()
-        raise LookupError("client.dll not found in cs2.exe!")
-    return mem, module.lpBaseOfDll, ThreadManager()
+def _attach() -> Attachment:
+    # Offsets are read here, not at import, so a re-attach after a game update picks up a fresh dump.
+    offsets = load_offsets()
+    mem = ProcessMemory.attach(GAME_PROCESS)
+    try:
+        client = mem.module_base(CLIENT_MODULE)
+    except LookupError:
+        mem.close()
+        raise
+    return mem, client, offsets, ThreadManager()
 
 
 try:
-    mem, client, thread_mgr = _attach()
-except pymem.exception.ProcessNotFound:
-    st.error("cs2.exe not found!", icon="\U0001f6a8")
-    st.stop()
-except pymem.exception.CouldNotOpenProcess:
-    st.error("Could not open cs2.exe for reading (try running CORAL as administrator).", icon="\U0001f6a8")
-    st.stop()
-except LookupError as e:
+    mem, client, offsets, thread_mgr = _attach()
+except OffsetError as e:
     st.error(str(e), icon="\U0001f6a8")
     st.stop()
+except ProcessNotFound:
+    st.error(f"{GAME_PROCESS} not found!", icon="\U0001f6a8")
+    st.stop()
+except CouldNotOpenProcess:
+    st.error(f"Could not open {GAME_PROCESS} for reading (try running CORAL as administrator).", icon="\U0001f6a8")
+    st.stop()
+except LookupError:
+    st.error(f"{CLIENT_MODULE} not found in {GAME_PROCESS}!", icon="\U0001f6a8")
+    st.stop()
+
+
+def _esp(stop_event: threading.Event, _cfg: ThreadConfig, mem: ProcessMemory, client: int, offsets: Offsets) -> None:
+    ESPController(mem, client, offsets).run(stop_event)
+
+
+def _toggle_worker(name: str, enabled: bool, worker: Callable[..., None]) -> None:
+    """Run `worker` while its toggle is on. Starting and stopping the thread is the only on/off switch."""
+    if enabled and not thread_mgr.is_running(name):
+        thread_mgr.start_thread(name, worker, (mem, client, offsets))
+    elif not enabled and thread_mgr.is_running(name):
+        thread_mgr.stop_thread(name)
+
 
 if "loaded" not in state:
     st.toast("coral.py loaded", icon="\U0001f4af")
@@ -89,23 +105,11 @@ with tab_aim:
     col_toggle, col_control = st.columns(2)
 
     with col_toggle:
-        # Trigger bot
         enable_trigger = st.toggle("Enable trigger bot")
-        thread_mgr.config.enable_trigger = enable_trigger
+        _toggle_worker("tbot", enable_trigger, trig)
 
-        if enable_trigger and not thread_mgr.is_running("tbot"):
-            thread_mgr.start_thread("tbot", trig, (mem, client))
-        elif not enable_trigger and thread_mgr.is_running("tbot"):
-            thread_mgr.stop_thread("tbot")
-
-        # RCS
         enable_rcs = st.toggle("Enable RCS")
-        thread_mgr.config.enable_rcs = enable_rcs
-
-        if enable_rcs and not thread_mgr.is_running("rcs"):
-            thread_mgr.start_thread("rcs", rcs, (mem, client))
-        elif not enable_rcs and thread_mgr.is_running("rcs"):
-            thread_mgr.stop_thread("rcs")
+        _toggle_worker("rcs", enable_rcs, rcs)
 
     with col_control:
         trigkey = st.selectbox(
@@ -128,21 +132,4 @@ with tab_aim:
 
 # ESP Tab
 with tab_esp:
-    enable_esp = st.toggle("Enable ESP")
-    thread_mgr.config.enable_esp = enable_esp
-
-    if enable_esp and not thread_mgr.is_running("esp"):
-
-        def _esp_thread(
-            stop_event,
-            cfg,
-            _mem: ProcessMemory = mem,
-            _client: int = client,
-        ) -> None:
-            controller = ESPController(_mem, _client)
-            controller.run(stop_event, cfg)
-
-        thread_mgr.start_thread("esp", _esp_thread, ())
-
-    if not enable_esp and thread_mgr.is_running("esp"):
-        thread_mgr.stop_thread("esp")
+    _toggle_worker("esp", st.toggle("Enable ESP"), _esp)

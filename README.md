@@ -15,6 +15,8 @@
 
 A streamlit web-app framework for Counter-Strike 2 mods built using Python. **For Educational purposes only.**
 
+CORAL's memory access is read-only. It opens `cs2.exe` with `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` and without SeDebugPrivilege, and it never writes to or injects into the game. The features built on those reads are not passive, though. The trigger bot and RCS act on what they read by synthesizing mouse input (`SendInput`), and ESP draws a topmost overlay window over the game.
+
 <div align="center">
 <img src="/assets/demo.png" alt="icon"/>
 </div>
@@ -52,8 +54,16 @@ To start the streamlit app, have CS2 running and double-click `start.bat`. This 
 
 The web app will compile and then start running at `http://localhost:8501` which will be automatically copied to the clipboard.
 
-Because the streamlit app is hosted on localhost, it can optionally be accessed through your phone if you create an exception for port `8501` in your firewall Inbound Rules.
+The control panel has no authentication, so `.streamlit/config.toml` binds it to `localhost` only. Keep it that way: anyone who can reach port `8501` can switch the features on and off.
+
+### 🧪 Tests
+
+The memory layer, the entity walk, the pawn reads, offset loading and the worker failure log are tested against a fake, in-process address space (`tests/fakes.py`) and throwaway dump files. The tests never open or read a real process.
+
+```bash
+uv run python -m unittest
+```
 
 ### ⚠️ Warning
 
-Cheating in Counter-Strike 2 is not condoned and there is no guarentee this app won't result in a ban. This project is intended for educational purposes showcasing read-only memory applications. **Use at your own risk!**
+Cheating in Counter-Strike 2 is not condoned and there is no guarentee this app won't result in a ban. This project is intended for educational purposes: it shows what read-only memory access to a game can recover, and what features built on those reads do to the game (synthesized input, an overlay), so the vectors are visible to people building anti-cheats. **Use at your own risk!**

@@ -1,8 +1,9 @@
 import ctypes
 from math import isfinite
 
-from utils.config import MOUSEEVENTF_MOVE
 from utils.structs import INPUT, MOUSEINPUT
+
+MOUSEEVENTF_MOVE = 0x0001  # winuser.h
 
 # ctypes function prototype
 SendInput = ctypes.windll.user32.SendInput

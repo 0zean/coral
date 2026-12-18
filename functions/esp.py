@@ -39,29 +39,29 @@ with contextlib.redirect_stdout(io.StringIO()):
     except ImportError:
         _HAS_PASSTHROUGH = False
 
-from utils.config import (
-    BONE_INDICES,
-    ENTITY_COLOR,
-    GWL_EXSTYLE,
-    OVERLAY_FPS,
-    TRANSPARENT,
-    WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
-)
+from utils.config import BONE_INDICES, OVERLAY_FPS
 from utils.entity import EntityManager
-from utils.memory import ProcessMemory
-from utils.offsets import offsets
-from utils.renderer import draw_entity
+from utils.memory import MemoryReadError, ProcessMemory
+from utils.offsets import Offsets
+from utils.renderer import ENTITY_COLOR, TRANSPARENT, draw_entity
 from utils.structs import ScreenSize
-from utils.thread_manager import ThreadConfig
+from utils.worker_log import WorkerLog
+
+_VIEW_MATRIX = struct.Struct("<16f")  # 4x4 row-major float matrix
+
+# Win32 extended window styles for the overlay (winuser.h)
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020  # click-through
+WS_EX_TOOLWINDOW = 0x00000080  # no taskbar button, not in Alt-Tab
 
 
 class ESPController:
-    __slots__ = ("_mem", "_client", "_screen", "_entity_mgr")
+    __slots__ = ("_mem", "_client", "_offsets", "_screen", "_entity_mgr")
 
-    def __init__(self, mem: ProcessMemory, client: int) -> None:
+    def __init__(self, mem: ProcessMemory, client: int, offsets: Offsets) -> None:
         self._mem = mem
         self._client = client
+        self._offsets = offsets
         # Re-query live screen metrics so overlay stays correct if the user
         # changed resolution or moved to a different display.
         self._screen = ScreenSize(
@@ -70,9 +70,8 @@ class ESPController:
         )
         self._entity_mgr = EntityManager(mem, client, offsets, BONE_INDICES)
 
-    def _get_view_matrix(self) -> tuple[float, ...] | None:
-        raw = self._mem.read_bytes(self._client + offsets["dwViewMatrix"], 64)
-        return struct.unpack("16f", raw) if raw else None
+    def _get_view_matrix(self) -> tuple[float, ...]:
+        return _VIEW_MATRIX.unpack(self._mem.read_bytes(self._client + self._offsets.dwViewMatrix, _VIEW_MATRIX.size))
 
     @staticmethod
     def _apply_win32_styles(hwnd: int) -> None:
@@ -87,7 +86,7 @@ class ESPController:
         style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)
 
-    def run(self, stop_event: threading.Event, thread_cfg: ThreadConfig) -> None:
+    def run(self, stop_event: threading.Event) -> None:
         set_trace_log_level(LOG_NONE)
 
         # window flags before creation
@@ -117,21 +116,19 @@ class ESPController:
         font = load_font_ex(font_path, 20, None, 0)
 
         # render loop
-        logged: set[type[Exception]] = set()
+        log = WorkerLog(logger, "ESP")
         while not window_should_close() and not stop_event.is_set():
             begin_drawing()
             clear_background(TRANSPARENT)
 
-            if thread_cfg.enable_esp:
-                try:
-                    vm = self._get_view_matrix()
-                    if vm is not None:
-                        for entity in self._entity_mgr.get_entities():
-                            draw_entity(entity, vm, self._screen, font, ENTITY_COLOR)
-                except Exception as exc:
-                    if type(exc) not in logged:  # one traceback per exception type, not one per frame
-                        logged.add(type(exc))
-                        logger.warning("ESP render error", exc_info=True)
+            try:
+                vm = self._get_view_matrix()
+                for entity in self._entity_mgr.get_entities(on_dropped=log.read_failed):
+                    draw_entity(entity, vm, self._screen, font, ENTITY_COLOR)
+            except MemoryReadError as exc:
+                log.read_failed(exc)  # view matrix or entity list unreadable this frame: draw nothing
+            except Exception as exc:  # noqa: BLE001 - one bug must not stop the loop; WorkerLog reports it
+                log.bug(exc)
 
             end_drawing()
 

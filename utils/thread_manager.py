@@ -13,9 +13,6 @@ class ThreadConfig:
 
     trigger_key: str = "shift"
     rcs_amount: float = 0.0
-    enable_trigger: bool = False
-    enable_rcs: bool = False
-    enable_esp: bool = False
 
 
 class ThreadManager:

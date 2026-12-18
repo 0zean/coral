@@ -6,20 +6,21 @@ from random import uniform
 import win32api
 import win32con
 from pynput.mouse import Button, Controller
-from win32gui import GetForegroundWindow, GetWindowText
 
 from utils.config import (
     CLICK_POST_DELAY,
     CLICK_PRE_DELAY,
-    CS2_WINDOW_TITLE,
     SLEEP_INACTIVE,
     SLEEP_PRESSED,
     SLEEP_RELEASED,
 )
-from utils.entity import ENTITY_IDENTITY_STRIDE
-from utils.memory import ProcessMemory
-from utils.offsets import offsets
+from utils.entity import EntityList
+from utils.game_window import game_focused
+from utils.memory import MemoryReadError, ProcessMemory
+from utils.offsets import Offsets
+from utils.player import local_pawn, read_team
 from utils.thread_manager import ThreadConfig
+from utils.worker_log import WorkerLog
 
 _mouse = Controller()
 logger = logging.getLogger(__name__)
@@ -74,10 +75,6 @@ def _key_down(key: str) -> bool:
     return vk != 0 and bool(win32api.GetAsyncKeyState(vk) & _KEY_DOWN)
 
 
-def _is_cs2_focused() -> bool:
-    return GetWindowText(GetForegroundWindow()) == CS2_WINDOW_TITLE
-
-
 def _click() -> None:
     """Simulate a left-click with randomised pre/post delays."""
     time.sleep(uniform(*CLICK_PRE_DELAY))
@@ -86,40 +83,23 @@ def _click() -> None:
     _mouse.release(Button.left)
 
 
-def _resolve_entity(mem: ProcessMemory, client: int, entity_id: int) -> int:
-    """
-    Resolve an entity index (e.g. m_iIDEntIndex) to its instance address via the entity list.
-
-    Returns the address, or 0 if any pointer in the chain is invalid.
-    """
-    ent_list = mem.read_ptr(client + offsets["dwEntityList"])
-    if not ent_list:
-        return 0
-
-    ent_entry = mem.read_ptr(ent_list + 0x8 * (entity_id >> 9) + 0x10)
-    if not ent_entry:
-        return 0
-
-    return mem.read_ptr(ent_entry + ENTITY_IDENTITY_STRIDE * (entity_id & 0x1FF))
-
-
-def trig(stop_event: threading.Event, thread_cfg: ThreadConfig, mem: ProcessMemory, client: int) -> None:
+def trig(
+    stop_event: threading.Event, thread_cfg: ThreadConfig, mem: ProcessMemory, client: int, offsets: Offsets
+) -> None:
     """
     Trigger bot thread.
 
     Args:
         stop_event (threading.Event): Signals the thread to exit cleanly.
-        thread_cfg (ThreadConfig): Shared mutable configuration (enable flag, trigger key).
+        thread_cfg (ThreadConfig): Shared mutable configuration (trigger key).
         mem (ProcessMemory): Process memory handle.
         client (int): client.dll base address.
+        offsets (Offsets): Offsets from the dump loaded at attach.
     """
+    log = WorkerLog(logger, "Triggerbot")
     while not stop_event.is_set():
         try:
-            if not thread_cfg.enable_trigger:
-                time.sleep(SLEEP_INACTIVE)
-                continue
-
-            if not _is_cs2_focused():
+            if not game_focused():
                 time.sleep(SLEEP_INACTIVE)
                 continue
 
@@ -128,33 +108,36 @@ def trig(stop_event: threading.Event, thread_cfg: ThreadConfig, mem: ProcessMemo
                 continue
 
             # Only read memory once the trigger key is confirmed held
-            player = mem.read_ptr(client + offsets["dwLocalPlayerPawn"])
+            player = local_pawn(mem, client, offsets)
             if not player:
                 time.sleep(SLEEP_PRESSED)
                 continue
 
-            entity_id = mem.read_i32(player + offsets["m_iIDEntIndex"])
+            entity_id = mem.read_i32(player + offsets.m_iIDEntIndex)
             if entity_id <= 0:
                 time.sleep(SLEEP_PRESSED)
                 continue
 
-            local_team = mem.read_u8(player + offsets["m_iTeamNum"])
+            local_team = read_team(mem, player, offsets)
 
-            entity = _resolve_entity(mem, client, entity_id)
+            entities = EntityList.at(mem, client, offsets)
+            entity = entities.entity(entity_id) if entities else 0
             if not entity:
                 time.sleep(SLEEP_PRESSED)
                 continue
 
-            entity_team = mem.read_u8(entity + offsets["m_iTeamNum"])
-            if entity_team == local_team:
+            if read_team(mem, entity, offsets) == local_team:
                 time.sleep(SLEEP_PRESSED)
                 continue
 
-            if mem.read_i32(entity + offsets["m_iHealth"]) > 0:
+            if mem.read_i32(entity + offsets.m_iHealth) > 0:
                 _click()
 
             time.sleep(SLEEP_PRESSED)
 
-        except Exception as e:
-            logger.warning("Triggerbot error: %s", e)
+        except MemoryReadError as exc:
+            log.read_failed(exc)  # local pawn or target freed mid-read: no target this tick
+            time.sleep(SLEEP_PRESSED)
+        except Exception as exc:  # noqa: BLE001 - one bug must not stop the loop; WorkerLog reports it
+            log.bug(exc)
             time.sleep(0.1)

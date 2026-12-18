@@ -2,12 +2,22 @@ import logging
 
 from raylibpy import Color, Font, Vector2, draw_circle_lines, draw_line, draw_rectangle_lines, draw_text, draw_text_ex
 
-from utils.config import HP_HIGH, HP_LOW, HP_MED, HP_TEXT_SZ, NAME_COLOR, NAME_SZ
 from utils.structs import EntitySnapshot, ScreenSize, Vec3
 from utils.visuals import world_to_screen
+from utils.worker_log import WorkerLog
 
 logger = logging.getLogger(__name__)
-_logged: set[type[Exception]] = set()
+
+HP_HIGH = Color(0, 200, 0, 255)
+HP_MED = Color(255, 140, 0, 255)
+HP_LOW = Color(255, 0, 0, 255)
+NAME_COLOR = Color(255, 255, 0, 255)
+ENTITY_COLOR = Color(0, 180, 255, 255)
+TRANSPARENT = Color(0, 0, 0, 0)
+NAME_SZ = 16
+HP_TEXT_SZ = 12
+
+_log = WorkerLog(logger, "ESP draw")  # module-level: draw_entity runs only on the ESP thread
 
 
 def _hp_color(hp: int) -> Color:
@@ -94,7 +104,5 @@ def draw_entity(
             draw_text(entity.name or "?", int(lx), int(min_y - NAME_SZ - 2), NAME_SZ, NAME_COLOR)
             draw_text(f"HP: {hp}", int(lx), int(max_y + 2), HP_TEXT_SZ, NAME_COLOR)
 
-    except Exception as exc:
-        if type(exc) not in _logged:  # one traceback per exception type, not one per frame
-            _logged.add(type(exc))
-            logger.warning("Error drawing entity %s", entity.name, exc_info=True)
+    except Exception as exc:  # noqa: BLE001 - one bug must not stop the loop; WorkerLog reports it
+        _log.bug(exc)
